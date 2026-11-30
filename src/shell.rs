@@ -1942,18 +1942,23 @@ unsafe fn task_command(state: &mut State, target: crate::task_popup::Target) {
         }
     }
 }
-fn set_tray_collapsed(state: &mut State, key: &str, collapsed: bool) {
-    if let Some(item) = state
-        .tray_snapshot
-        .items
-        .iter()
-        .find(|item| item.key == key)
-        && let Some(host) = &state.tray_host
-    {
-        host.send(tray::Command::SetCollapsed(
-            item.preference_key.clone(),
+fn tray_insertion(state: &State, point: POINT) -> Option<(&str, bool, RECT)> {
+    tray::insertion(
+        state.hits.iter().filter_map(|hit| match &hit.action {
+            Action::TrayIcon(key) => Some((key.as_str(), hit.rect)),
+            _ => None,
+        }),
+        point,
+    )
+}
+
+fn place_tray_icon(state: &State, key: String, collapsed: bool, anchor: Option<(String, bool)>) {
+    if let Some(host) = &state.tray_host {
+        host.send(tray::Command::Place {
+            key,
             collapsed,
-        ));
+            anchor,
+        });
     }
 }
 
@@ -2357,7 +2362,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, message: u32, w: WPARAM, l: LPARAM
                         && point.y >= state.tray_rect.top
                         && point.y < state.tray_rect.bottom
                     {
-                        set_tray_collapsed(state, &key, false);
+                        let anchor = tray_insertion(state, point)
+                            .map(|(target, after, _)| (target.into(), after));
+                        place_tray_icon(state, key, false, anchor);
                     }
                 }
                 0
@@ -2776,14 +2783,20 @@ unsafe extern "system" fn wndproc(hwnd: HWND, message: u32, w: WPARAM, l: LPARAM
                     if active {
                         let mut point = POINT { x, y };
                         ClientToScreen(hwnd, &mut point);
-                        if state
+                        if let Some(popup) = state
                             .tray_popup
                             .as_ref()
-                            .is_some_and(|popup| popup.contains(point))
-                            || matches!(action, Some(Action::TrayPanel))
+                            .filter(|popup| popup.contains(point))
                         {
-                            set_tray_collapsed(state, &key, true);
+                            place_tray_icon(state, key, true, popup.drop_anchor(point));
+                        } else if matches!(action, Some(Action::TrayPanel)) {
+                            place_tray_icon(state, key, true, None);
+                        } else if PtInRect(&state.tray_rect, POINT { x, y }) != 0 {
+                            let anchor = tray_insertion(state, POINT { x, y })
+                                .map(|(target, after, _)| (target.into(), after));
+                            place_tray_icon(state, key, false, anchor);
                         }
+                        InvalidateRect(hwnd, null(), 0);
                     } else if matches!(&action,Some(Action::TrayIcon(current)) if current==&key) {
                         execute(state, Action::TrayIcon(key));
                     }
@@ -2846,6 +2859,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, message: u32, w: WPARAM, l: LPARAM
                     if let Some(ghost) = &state.tray_ghost {
                         ghost.follow();
                     }
+                    InvalidateRect(hwnd, null(), 0);
                     if let Some(popup) = &mut state.tray_popup {
                         let mut point: POINT = zeroed();
                         if GetCursorPos(&mut point) != 0 {
@@ -3621,6 +3635,22 @@ unsafe fn paint(state: &mut State) {
                 &format!("后面的应用（{}）", layout.trailing.len()),
                 Action::Overflow(hidden),
             );
+        }
+        if state
+            .tray_drag
+            .as_ref()
+            .is_some_and(|(_, _, active)| *active)
+            || state.tray_popup.as_ref().is_some_and(tray::Popup::dragging)
+        {
+            let mut point = POINT::default();
+            if GetCursorPos(&mut point) != 0
+                && ScreenToClient(state.hwnd, &mut point) != 0
+                && PtInRect(&state.tray_rect, point) != 0
+                && !matches!(hit_action(state, point.x, point.y), Some(Action::TrayPanel))
+                && let Some((_, after, rect)) = tray_insertion(state, point)
+            {
+                tray::draw_insertion(buffer, rect, after);
+            }
         }
         SelectObject(buffer, old_font);
         if let Some(layer) = state.drag_layer.as_mut() {

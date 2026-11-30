@@ -22,6 +22,47 @@ use std::sync::{
     atomic::Ordering,
     mpsc::{self, Receiver, SyncSender},
 };
+use windows_sys::Win32::Foundation::{POINT, RECT};
+
+/// Resolve an insertion in the nearest row, including the gaps between icons.
+pub(crate) fn insertion<'a>(
+    icons: impl Iterator<Item = (&'a str, RECT)> + Clone,
+    point: POINT,
+) -> Option<(&'a str, bool, RECT)> {
+    let row = icons
+        .clone()
+        .min_by_key(|(_, rect)| (point.y - (rect.top + rect.bottom) / 2).abs())?
+        .1
+        .top;
+    let mut last = None;
+    for (key, rect) in icons.filter(|(_, rect)| rect.top == row) {
+        if point.x < (rect.left + rect.right) / 2 {
+            return Some((key, false, rect));
+        }
+        last = Some((key, true, rect));
+    }
+    last
+}
+
+pub(crate) unsafe fn draw_insertion(
+    dc: windows_sys::Win32::Graphics::Gdi::HDC,
+    rect: RECT,
+    after: bool,
+) {
+    use windows_sys::Win32::Graphics::Gdi::*;
+    let x = if after { rect.right } else { rect.left };
+    let mark = RECT {
+        left: x - 1,
+        right: x + 1,
+        top: rect.top + 2,
+        bottom: rect.bottom - 2,
+    };
+    unsafe {
+        let brush = CreateSolidBrush(crate::visual::theme::palette().active_border);
+        FillRect(dc, &mark, brush);
+        ultra_bar_native_ui::fonts::delete_object(brush);
+    }
+}
 
 // Check only during the brief icon-to-preview handoff or while the user is
 // interacting with that external preview. Idle trays block without a timer.
@@ -82,6 +123,11 @@ pub enum Command {
     Refresh,
     Import,
     SetCollapsed(String, bool),
+    Place {
+        key: String,
+        collapsed: bool,
+        anchor: Option<(String, bool)>,
+    },
     Click(String, Click),
     FramesChanged,
     Hover(String, HoverEvent, (i32, i32)),
@@ -228,6 +274,28 @@ impl Host {
                 let mut next = preferences.clone();
                 let mut save = false;
                 match &command {
+                    Command::Place {
+                        key,
+                        collapsed,
+                        anchor,
+                    } => {
+                        let stable_id = |key: &str| {
+                            items
+                                .iter()
+                                .chain(current.items.iter())
+                                .find(|item| item.key == key)
+                                .map(|item| item.preference_key.as_str())
+                        };
+                        if let Some(id) = stable_id(key) {
+                            let target = anchor
+                                .as_ref()
+                                .and_then(|(key, after)| stable_id(key).map(|id| (id, *after)));
+                            if anchor.is_none() || target.is_some() {
+                                next.merge(from_live(None));
+                                save = next.place(id, *collapsed, target);
+                            }
+                        }
+                    }
                     Command::Import => {
                         let mut incoming: Vec<_> = from_live(None).collect();
                         let mut partial = false;

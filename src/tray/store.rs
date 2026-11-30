@@ -75,6 +75,28 @@ impl Preferences {
             .find(|entry| entry.id == id)
             .map_or(native, |entry| entry.collapsed)
     }
+    pub fn place(&mut self, id: &str, collapsed: bool, anchor: Option<(&str, bool)>) -> bool {
+        let Some(source) = self.entries.iter().position(|entry| entry.id == id) else {
+            return false;
+        };
+        let mut destination = match anchor {
+            Some((anchor, after)) => {
+                let Some(index) = self.entries.iter().position(|entry| entry.id == anchor) else {
+                    return false;
+                };
+                index + usize::from(after)
+            }
+            None => self.entries.len(),
+        };
+        destination -= usize::from(destination > source);
+        if source == destination && self.entries[source].collapsed == collapsed {
+            return false;
+        }
+        let mut entry = self.entries.remove(source);
+        entry.collapsed = collapsed;
+        self.entries.insert(destination, entry);
+        true
+    }
 }
 
 #[cfg(test)]
@@ -116,6 +138,33 @@ mod tests {
         assert!(!path.with_extension("json.new").exists());
         std::fs::remove_file(&path).unwrap();
         std::fs::remove_dir(root).unwrap();
+    }
+    #[test]
+    fn placement_reorders_each_area_and_preserves_the_other_area() {
+        let mut preferences = Preferences {
+            entries: [false, true, false, true]
+                .into_iter()
+                .enumerate()
+                .map(|(index, hidden)| item("C:/App.exe", index as u32, hidden))
+                .collect(),
+            ..Default::default()
+        };
+        let key = |uid| identity("C:/App.exe", uid);
+        assert!(preferences.place(&key(2), false, Some((&key(0), false))));
+        assert!(preferences.place(&key(1), true, Some((&key(3), true))));
+        assert!(preferences.place(&key(2), true, Some((&key(1), true))));
+        assert!(!preferences.place(&key(2), true, Some((&key(2), true))));
+        let restored = Preferences::parse(&serde_json::to_vec(&preferences).unwrap()).unwrap();
+        let order = |hidden| {
+            restored
+                .entries
+                .iter()
+                .filter(|item| item.collapsed == hidden)
+                .map(|item| item.uid)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(order(false), [0]);
+        assert_eq!(order(true), [3, 1, 2]);
     }
     fn item(path: &str, uid: u32, collapsed: bool) -> Preference {
         Preference {

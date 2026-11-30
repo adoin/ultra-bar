@@ -36,7 +36,7 @@ struct State {
     hold_inactive: bool,
     drag: Option<(String, POINT, bool)>,
     ghost: Option<super::drag_image::Ghost>,
-    drop_target: bool,
+    drop_target: Option<POINT>,
     dropped: Option<(String, POINT)>,
     hwnd: HWND,
     owner: HWND,
@@ -78,16 +78,14 @@ impl Popup {
     }
     pub unsafe fn drag_feedback(&mut self, point: POINT) {
         unsafe {
-            let active = self.contains(point);
-            if active != self.state.drop_target {
-                self.state.drop_target = active;
-                InvalidateRect(self.state.hwnd, null(), 0);
-            }
+            let mut local = point;
+            ScreenToClient(self.state.hwnd, &mut local);
+            set_drop_point(&mut self.state, local);
         }
     }
     pub unsafe fn end_drag(&mut self) {
         unsafe {
-            self.state.drop_target = false;
+            self.state.drop_target = None;
             InvalidateRect(self.state.hwnd, null(), 0);
         }
     }
@@ -110,6 +108,16 @@ impl Popup {
     }
     pub fn take_drop(&mut self) -> Option<(String, POINT)> {
         self.state.dropped.take()
+    }
+    pub fn dragging(&self) -> bool {
+        self.state
+            .drag
+            .as_ref()
+            .is_some_and(|(_, _, active)| *active)
+    }
+    pub unsafe fn drop_anchor(&self, mut point: POINT) -> Option<(String, bool)> {
+        unsafe { ScreenToClient(self.state.hwnd, &mut point) };
+        insertion(&self.state, point).map(|(key, after, _)| (key.into(), after))
     }
     pub unsafe fn open_for_drag(&mut self, dpi: i32) {
         unsafe {
@@ -142,7 +150,7 @@ impl Popup {
                 hold_inactive: false,
                 drag: None,
                 ghost: None,
-                drop_target: false,
+                drop_target: None,
                 dropped: None,
                 hwnd: null_mut(),
                 owner,
@@ -275,6 +283,26 @@ fn indices(state: &State) -> Vec<usize> {
             .unwrap_or(usize::MAX)
     });
     output
+}
+
+fn insertion(state: &State, point: POINT) -> Option<(&str, bool, RECT)> {
+    super::insertion(
+        state.hits.iter().filter_map(|hit| match &hit.action {
+            Action::Icon(key) => Some((key.as_str(), hit.rect)),
+            _ => None,
+        }),
+        point,
+    )
+}
+
+unsafe fn set_drop_point(state: &mut State, point: POINT) {
+    unsafe {
+        let mut area = RECT::default();
+        GetClientRect(state.hwnd, &mut area);
+        state.drop_target =
+            (IsWindowVisible(state.hwnd) != 0 && PtInRect(&area, point) != 0).then_some(point);
+        InvalidateRect(state.hwnd, null(), 0);
+    }
 }
 unsafe fn position(state: &mut State) {
     unsafe {
@@ -526,6 +554,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, message: u32, w: WPARAM, l: LPARAM
                     if let Some(ghost) = &state.ghost {
                         ghost.follow();
                     }
+                    set_drop_point(state, POINT { x, y });
+                    InvalidateRect(state.owner, null(), 0);
                 }
                 0
             }
@@ -544,7 +574,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, message: u32, w: WPARAM, l: LPARAM
                 state.context = None;
                 state.hold_inactive = false;
                 KillTimer(hwnd, super::context_menu::TIMER);
-                state.drop_target = false;
+                state.drop_target = None;
                 state.ghost = None;
                 state.hover.leave(&state.sender);
                 0
@@ -559,6 +589,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, message: u32, w: WPARAM, l: LPARAM
                     state.cancelled_click = true;
                 }
                 state.drag = None;
+                state.drop_target = None;
+                InvalidateRect(hwnd, null(), 0);
+                InvalidateRect(state.owner, null(), 0);
                 if message == WM_CANCELMODE && GetCapture() == hwnd {
                     ReleaseCapture();
                 }
@@ -591,6 +624,18 @@ unsafe extern "system" fn wndproc(hwnd: HWND, message: u32, w: WPARAM, l: LPARAM
                             x: l as u16 as i16 as i32,
                             y: (l >> 16) as u16 as i16 as i32,
                         };
+                        let mut area = RECT::default();
+                        GetClientRect(hwnd, &mut area);
+                        if PtInRect(&area, point) != 0 {
+                            let anchor = insertion(state, point)
+                                .map(|(target, after, _)| (target.into(), after));
+                            let _ = state.sender.try_send(Command::Place {
+                                key,
+                                collapsed: true,
+                                anchor,
+                            });
+                            return 0;
+                        }
                         ClientToScreen(hwnd, &mut point);
                         state.dropped = Some((key, point));
                         PostMessageW(state.owner, crate::shell::TRAY_DROP, 0, 0);
@@ -753,19 +798,23 @@ unsafe fn paint(state: &mut State) {
             button(right - 30, 18, "›", Action::Next);
         }
         SelectObject(dc, old);
-        if state.drop_target {
-            let brush = CreateSolidBrush(visual::theme::palette().active_border);
-            FrameRect(
-                surface.dc,
-                &RECT {
-                    left: 2,
-                    top: 2,
-                    right: area.right - 2,
-                    bottom: area.bottom - 2,
-                },
-                brush,
-            );
-            ultra_bar_native_ui::fonts::delete_object(brush);
+        if let Some(point) = state.drop_target {
+            if let Some((_, after, rect)) = insertion(state, point) {
+                super::draw_insertion(dc, rect, after);
+            } else {
+                let brush = CreateSolidBrush(visual::theme::palette().active_border);
+                FrameRect(
+                    surface.dc,
+                    &RECT {
+                        left: 2,
+                        top: 2,
+                        right: area.right - 2,
+                        bottom: area.bottom - 2,
+                    },
+                    brush,
+                );
+                ultra_bar_native_ui::fonts::delete_object(brush);
+            }
         }
         surface.present(state.hwnd, state.glass);
         if let Some(tips) = &mut state.tips {
@@ -947,6 +996,26 @@ mod tests {
                 action: Action::Icon("test-icon".into()),
                 label: "Test icon".into(),
             }];
+            popup.state.hits.push(Hit {
+                rect: RECT {
+                    left: 42,
+                    top: 0,
+                    right: 78,
+                    bottom: 40,
+                },
+                action: Action::Icon("next-icon".into()),
+                label: "Next icon".into(),
+            });
+            SendMessageW(popup.state.hwnd, WM_LBUTTONDOWN, 0, point(10, 10));
+            SendMessageW(popup.state.hwnd, WM_MOUSEMOVE, 0, point(69, 10));
+            SendMessageW(popup.state.hwnd, WM_LBUTTONUP, 0, point(69, 10));
+            assert!(matches!(
+                receiver.try_recv(),
+                Ok(Command::Place { key, collapsed: true, anchor: Some((target, true)) })
+                    if key == "test-icon" && target == "next-icon"
+            ));
+            assert!(popup.take_drop().is_none());
+            assert_ne!(IsWindowVisible(popup.state.hwnd), 0);
             SendMessageW(popup.state.hwnd, WM_RBUTTONUP, 0, point(10, 10));
             assert!(
                 matches!(receiver.try_recv(),Ok(Command::Click(key,Click::Right)) if key=="test-icon")
