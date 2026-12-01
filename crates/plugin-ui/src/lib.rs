@@ -30,6 +30,7 @@ pub struct Row {
     pub title: String,
     pub detail: String,
     pub path: Option<String>,
+    pub launch_path: Option<String>,
     pub uninstall: Option<String>,
 }
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -50,10 +51,20 @@ impl ResultAction {
     }
 }
 impl Row {
+    fn open_path(&self, locate: bool) -> Option<&String> {
+        if locate {
+            self.path.as_ref()
+        } else {
+            self.launch_path.as_ref().or(self.path.as_ref())
+        }
+    }
     fn actions(&self) -> Vec<ResultAction> {
         let mut actions = vec![];
+        if self.open_path(false).is_some() {
+            actions.push(ResultAction::Open);
+        }
         if self.path.is_some() {
-            actions.extend([ResultAction::Open, ResultAction::Locate, ResultAction::Copy]);
+            actions.extend([ResultAction::Locate, ResultAction::Copy]);
         }
         if self.uninstall.is_some() {
             actions.push(ResultAction::Uninstall);
@@ -406,7 +417,11 @@ pub fn run(
     Ok(())
 }
 unsafe fn open(state: &State, parent: bool) {
-    if let Some(path) = state.rows.get(state.selected).and_then(|r| r.path.as_ref()) {
+    if let Some(path) = state
+        .rows
+        .get(state.selected)
+        .and_then(|r| r.open_path(parent))
+    {
         let _ = send(&PluginEvent::Open {
             path: path.clone(),
             select_parent: parent,
@@ -1140,6 +1155,29 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: usize, l: isize) -> LRES
 #[cfg(test)]
 mod result_action_tests {
     use super::*;
+    #[test]
+    fn application_actions_keep_launch_and_file_location_separate() {
+        let app = Row {
+            path: Some(r"D:\App Files\Example.exe".into()),
+            launch_path: Some(r"C:\Start Menu\Example.lnk".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            app.open_path(false).map(String::as_str),
+            Some(r"C:\Start Menu\Example.lnk")
+        );
+        assert_eq!(
+            app.open_path(true).map(String::as_str),
+            Some(r"D:\App Files\Example.exe")
+        );
+        let virtual_app = Row {
+            path: None,
+            launch_path: Some(r"shell:AppsFolder\Example_family!App".into()),
+            ..Default::default()
+        };
+        assert_eq!(virtual_app.actions(), [ResultAction::Open]);
+        assert!(virtual_app.open_path(true).is_none());
+    }
     #[test]
     fn files_cannot_uninstall_and_unlaunchable_apps_still_offer_uninstall() {
         let file = Row {
