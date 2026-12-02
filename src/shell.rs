@@ -42,6 +42,7 @@ const TRAY_IMPORT_PROMPT: u32 = WM_APP + 4;
 const CLOCK_UPDATE: u32 = WM_APP + 7;
 const ENVIRONMENT_UPDATE: u32 = WM_APP + 20;
 const FULLSCREEN_UPDATE: u32 = WM_APP + 60;
+const EXTERNAL_MOVE: u32 = WM_APP + 61;
 static FULLSCREEN_PENDING: AtomicBool = AtomicBool::new(false);
 const ENV_LAYOUT: u32 = 1;
 const ENV_GLASS: u32 = 2;
@@ -186,6 +187,7 @@ struct State {
     drag_settling: bool,
     drag_seed: Vec<(usize, i32)>,
     hidden: Vec<HWND>,
+    native_move: Option<NativeMove>,
     original_taskbar_state: Option<u32>,
     appbar: bool,
     appbar_positioned: bool,
@@ -194,6 +196,12 @@ struct State {
     started: Instant,
     smoke_seconds: u64,
     dpi: i32,
+}
+
+struct NativeMove {
+    window: HWND,
+    thread: u32,
+    hidden: Vec<HWND>,
 }
 
 impl Drop for State {
@@ -347,6 +355,7 @@ pub fn run(options: Options) -> Result<()> {
             drag_settling: false,
             drag_seed: vec![],
             hidden: vec![],
+            native_move: None,
             original_taskbar_state: None,
             appbar: false,
             appbar_positioned: false,
@@ -497,24 +506,23 @@ pub fn run(options: Options) -> Result<()> {
             eprintln!("[startup] {error:#}");
         }
         refresh_fullscreen(&mut state);
-        let hook = SetWinEventHook(
-            EVENT_OBJECT_CREATE,
-            EVENT_OBJECT_NAMECHANGE,
-            null_mut(),
-            Some(win_event),
-            0,
-            0,
-            WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
-        );
-        let foreground_hook = SetWinEventHook(
-            EVENT_SYSTEM_FOREGROUND,
-            EVENT_SYSTEM_FOREGROUND,
-            null_mut(),
-            Some(win_event),
-            0,
-            0,
-            WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
-        );
+        let hooks = [
+            (EVENT_OBJECT_CREATE, EVENT_OBJECT_REORDER),
+            (EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_NAMECHANGE),
+            (EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND),
+            (EVENT_SYSTEM_MOVESIZESTART, EVENT_SYSTEM_MOVESIZEEND),
+        ]
+        .map(|(first, last)| {
+            SetWinEventHook(
+                first,
+                last,
+                null_mut(),
+                Some(win_event),
+                0,
+                0,
+                WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+            )
+        });
         SetTimer(hwnd, 1, 1000, None);
         if !options.isolated && !state.fullscreen_hidden {
             ShowWindow(hwnd, SW_SHOWNOACTIVATE);
@@ -542,11 +550,8 @@ pub fn run(options: Options) -> Result<()> {
                 DispatchMessageW(&msg);
             }
         }
-        if !hook.is_null() {
+        for hook in hooks.into_iter().filter(|hook| !hook.is_null()) {
             UnhookWinEvent(hook);
-        }
-        if !foreground_hook.is_null() {
-            UnhookWinEvent(foreground_hook);
         }
         drop(state);
         CloseHandle(mutex);
@@ -563,11 +568,32 @@ unsafe extern "system" fn win_event(
     _: u32,
     _: u32,
 ) {
-    TASKS_DIRTY.store(true, Ordering::Relaxed);
-    if (event == EVENT_SYSTEM_FOREGROUND
-        || (event == EVENT_OBJECT_LOCATIONCHANGE && object == 0 && child == 0))
-        && !FULLSCREEN_PENDING.swap(true, Ordering::Relaxed)
+    let window_event = object == OBJID_WINDOW && child == 0;
+    if window_event
+        && matches!(
+            event,
+            EVENT_OBJECT_CREATE
+                | EVENT_OBJECT_DESTROY
+                | EVENT_OBJECT_SHOW
+                | EVENT_OBJECT_HIDE
+                | EVENT_OBJECT_REORDER
+                | EVENT_OBJECT_NAMECHANGE
+                | EVENT_SYSTEM_FOREGROUND
+        )
     {
+        TASKS_DIRTY.store(true, Ordering::Relaxed);
+    }
+    // MOVESIZEEND covers interactive drags. The existing one-second check
+    // picks up programmatic geometry changes without running on every move.
+    if matches!(event, EVENT_SYSTEM_MOVESIZESTART | EVENT_SYSTEM_MOVESIZEEND) {
+        unsafe {
+            let owner = FindWindowW(wide("UltraBar.Window").as_ptr(), null());
+            if !owner.is_null() {
+                PostMessageW(owner, EXTERNAL_MOVE, event as usize, hwnd as isize);
+            }
+        }
+    }
+    if event == EVENT_SYSTEM_FOREGROUND && !FULLSCREEN_PENDING.swap(true, Ordering::Relaxed) {
         unsafe {
             let owner = FindWindowW(wide("UltraBar.Window").as_ptr(), null());
             if owner.is_null() || PostMessageW(owner, FULLSCREEN_UPDATE, 0, 0) == 0 {
@@ -592,7 +618,7 @@ unsafe extern "system" fn win_event(
             }
         }
     }
-    if object == 0 && child == 0 {
+    if window_event {
         tray::hover_popup_event(hwnd, event);
     }
 }
@@ -2260,6 +2286,22 @@ unsafe extern "system" fn wndproc(hwnd: HWND, message: u32, w: WPARAM, l: LPARAM
                 refresh_fullscreen(state);
                 0
             }
+            EXTERNAL_MOVE => {
+                let window = l as HWND;
+                if w as u32 == EVENT_SYSTEM_MOVESIZESTART {
+                    pause_native_taskbars(state, window);
+                } else {
+                    if state
+                        .native_move
+                        .as_ref()
+                        .is_some_and(|moving| moving.window == window || window.is_null())
+                    {
+                        resume_native_taskbars(state);
+                    }
+                    refresh_fullscreen(state);
+                }
+                0
+            }
             WM_COPYDATA if l != 0 => {
                 let packet =
                     &*(l as *const windows_sys::Win32::System::DataExchange::COPYDATASTRUCT);
@@ -2418,6 +2460,18 @@ unsafe extern "system" fn wndproc(hwnd: HWND, message: u32, w: WPARAM, l: LPARAM
                     return 0;
                 }
                 if w == 1 {
+                    if let Some(moving) = &state.native_move {
+                        let mut info = GUITHREADINFO {
+                            cbSize: size_of::<GUITHREADINFO>() as u32,
+                            ..zeroed()
+                        };
+                        if IsWindow(moving.window) == 0
+                            || GetGUIThreadInfo(moving.thread, &mut info) == 0
+                            || info.flags & GUI_INMOVESIZE == 0
+                        {
+                            resume_native_taskbars(state);
+                        }
+                    }
                     refresh_fullscreen(state);
                     if state.updates.poll() {
                         refresh_settings(state);
@@ -5512,6 +5566,72 @@ pub fn restore_watch(args: &[String]) -> Result<()> {
 const NATIVE_STYLE_PROPERTY: &str = "UltraBar.NativeTaskbar.OriginalExStyle.v1";
 const NATIVE_OWNER_PROPERTY: &str = "UltraBar.NativeTaskbar.Owner.v1";
 const NATIVE_VISIBILITY_PROPERTY: &str = "UltraBar.NativeTaskbar.OriginalVisibility.v1";
+
+// Leaving the native window transparent preserves Shell_NotifyIconGetRect.
+// During another window's move loop, temporarily remove it from composition.
+unsafe fn pause_native_taskbars(state: &mut State, window: HWND) {
+    unsafe {
+        if !state.appbar
+            || window.is_null()
+            || state
+                .native_move
+                .as_ref()
+                .is_some_and(|moving| moving.window == window)
+        {
+            return;
+        }
+        let mut pid = 0;
+        let thread = GetWindowThreadProcessId(window, &mut pid);
+        if thread == 0 || pid == std::process::id() {
+            return;
+        }
+        resume_native_taskbars(state);
+        let owner = wide(NATIVE_OWNER_PROPERTY);
+        let style = wide(NATIVE_STYLE_PROPERTY);
+        let hidden: Vec<_> = state
+            .hidden
+            .iter()
+            .copied()
+            .filter(|handle| {
+                GetPropW(*handle, owner.as_ptr()) as usize == std::process::id() as usize
+                    && !GetPropW(*handle, style.as_ptr()).is_null()
+                    && IsWindowVisible(*handle) != 0
+                    && ShowWindowAsync(*handle, SW_HIDE) != 0
+            })
+            .collect();
+        if !hidden.is_empty() {
+            ultra_bar_native_ui::diagnostics::event(
+                "shell",
+                "move.native_taskbar_paused",
+                serde_json::json!({"window":window as usize,"pid":pid,"count":hidden.len()}),
+            );
+            state.native_move = Some(NativeMove {
+                window,
+                thread,
+                hidden,
+            });
+        }
+    }
+}
+
+unsafe fn resume_native_taskbars(state: &mut State) {
+    let Some(moving) = state.native_move.take() else {
+        return;
+    };
+    unsafe {
+        let owner = wide(NATIVE_OWNER_PROPERTY);
+        for handle in moving.hidden {
+            if GetPropW(handle, owner.as_ptr()) as usize == std::process::id() as usize {
+                ShowWindowAsync(handle, SW_SHOWNA);
+            }
+        }
+    }
+    ultra_bar_native_ui::diagnostics::event(
+        "shell",
+        "move.native_taskbar_resumed",
+        serde_json::json!({"window":moving.window as usize}),
+    );
+}
 
 // Overflow windows can be created after takeover. Claim them lazily, only when
 // the primary Explorer taskbar belongs to this instance. The recovery helper
