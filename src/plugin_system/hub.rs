@@ -72,6 +72,7 @@ struct State {
     icons: HFONT,
     dpi: i32,
     glass: bool,
+    glass_suspended: bool,
     sender: SyncSender<Request>,
     updates: Receiver<Arc<Snapshot>>,
     snapshot: Arc<Snapshot>,
@@ -326,6 +327,7 @@ impl Hub {
                 icons: null_mut(),
                 dpi: 96,
                 glass: false,
+                glass_suspended: false,
                 sender,
                 updates,
                 snapshot,
@@ -453,6 +455,38 @@ unsafe extern "system" fn wndproc(hwnd: HWND, message: u32, w: WPARAM, l: LPARAM
         }
         let state = &mut *pointer;
         match message {
+            WM_ENTERSIZEMOVE => {
+                if state.glass && !state.glass_suspended {
+                    state.glass_suspended = crate::visual::set_glass(hwnd, false);
+                    if state.glass_suspended {
+                        InvalidateRect(hwnd, null(), 0);
+                    }
+                }
+                0
+            }
+            WM_EXITSIZEMOVE => {
+                if std::mem::take(&mut state.glass_suspended) {
+                    state.glass = crate::visual::enable_glass(hwnd);
+                    InvalidateRect(hwnd, null(), 0);
+                }
+                0
+            }
+            WM_NCHITTEST => {
+                let mut point = POINT {
+                    x: l as i16 as i32,
+                    y: (l >> 16) as i16 as i32,
+                };
+                ScreenToClient(hwnd, &mut point);
+                let mut area = RECT::default();
+                GetClientRect(hwnd, &mut area);
+                if (0..46 * state.dpi / 96).contains(&point.y)
+                    && (0..area.right - 96 * state.dpi / 96).contains(&point.x)
+                {
+                    HTCAPTION as _
+                } else {
+                    HTCLIENT as _
+                }
+            }
             WM_PAINT => {
                 paint(state);
                 0
@@ -1156,7 +1190,7 @@ unsafe fn paint(state: &mut State) {
         if let Some(path) = &state.export {
             let _ = surface.save_bmp(path);
         }
-        surface.present(state.hwnd, state.glass);
+        surface.present(state.hwnd, state.glass && !state.glass_suspended);
         if let Some(tips) = &mut state.tips {
             tips.sync(
                 state

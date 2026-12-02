@@ -287,6 +287,12 @@ unsafe fn icon_width(icon: HICON) -> i32 {
 /// # Safety
 /// The caller must own the live window and invoke this on its UI thread.
 pub unsafe fn enable_glass(hwnd: HWND) -> bool {
+    unsafe { set_glass(hwnd, true) }
+}
+
+/// # Safety
+/// The caller must own the live window and invoke this on its UI thread.
+pub unsafe fn set_glass(hwnd: HWND, enabled: bool) -> bool {
     #[repr(C)]
     struct Accent {
         state: i32,
@@ -309,8 +315,8 @@ pub unsafe fn enable_glass(hwnd: HWND) -> bool {
         };
         let set: unsafe extern "system" fn(HWND, *mut Data) -> BOOL = std::mem::transmute(address);
         let mut accent = Accent {
-            state: 3,
-            flags: 2,
+            state: if enabled { 3 } else { 0 },
+            flags: if enabled { 2 } else { 0 },
             tint: 0,
             animation: 0,
         };

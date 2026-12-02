@@ -48,6 +48,8 @@ struct State {
     nav_scroll: usize,
     tips: Option<Tooltips>,
     pending_update: Option<String>,
+    glass: bool,
+    glass_suspended: bool,
 }
 pub struct Window {
     hwnd: HWND,
@@ -99,6 +101,8 @@ impl Window {
                 nav_scroll: 0,
                 tips: None,
                 pending_update: None,
+                glass: false,
+                glass_suspended: false,
             });
             let mut work: MONITORINFO = zeroed();
             work.cbSize = size_of::<MONITORINFO>() as _;
@@ -129,6 +133,7 @@ impl Window {
                 return None;
             }
             let glass = crate::visual::enable_glass(hwnd);
+            state.glass = glass;
             ultra_bar_native_ui::diagnostics::event(
                 "render",
                 "settings.created",
@@ -353,6 +358,22 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: usize, l: isize) -> LRES
         let s = &mut *ptr;
         let unit = |v| v * s.dpi / 96;
         match msg {
+            WM_ENTERSIZEMOVE => {
+                if s.glass && !s.glass_suspended {
+                    s.glass_suspended = crate::visual::set_glass(hwnd, false);
+                    if s.glass_suspended {
+                        SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA);
+                    }
+                }
+                0
+            }
+            WM_EXITSIZEMOVE => {
+                if std::mem::take(&mut s.glass_suspended) {
+                    s.glass = crate::visual::enable_glass(hwnd);
+                    SetLayeredWindowAttributes(hwnd, 0, if s.glass { 244 } else { 255 }, LWA_ALPHA);
+                }
+                0
+            }
             WM_CLOSE => {
                 ShowWindow(hwnd, SW_HIDE);
                 0

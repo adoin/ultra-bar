@@ -513,15 +513,14 @@ pub fn run(options: Options) -> Result<()> {
             (EVENT_SYSTEM_MOVESIZESTART, EVENT_SYSTEM_MOVESIZEEND),
         ]
         .map(|(first, last)| {
-            SetWinEventHook(
-                first,
-                last,
-                null_mut(),
-                Some(win_event),
-                0,
-                0,
-                WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
-            )
+            // The same native-taskbar composition issue applies to modal moves
+            // of settings and other windows owned by Ultra Bar itself.
+            let flags = if first == EVENT_SYSTEM_MOVESIZESTART {
+                WINEVENT_OUTOFCONTEXT
+            } else {
+                WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS
+            };
+            SetWinEventHook(first, last, null_mut(), Some(win_event), 0, 0, flags)
         });
         SetTimer(hwnd, 1, 1000, None);
         if !options.isolated && !state.fullscreen_hidden {
@@ -686,6 +685,20 @@ unsafe fn refresh_fullscreen(state: &mut State) {
             && state.settings.hide_fullscreen
             && crate::fullscreen::active(state.hwnd, state.native_fullscreen);
         if hidden == state.fullscreen_hidden {
+            if !hidden
+                && IsWindowVisible(state.hwnd) != 0
+                && GetWindowLongPtrW(state.hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST as isize == 0
+            {
+                SetWindowPos(
+                    state.hwnd,
+                    HWND_TOPMOST,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                );
+            }
             return;
         }
         state.fullscreen_hidden = hidden;
@@ -2670,15 +2683,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, message: u32, w: WPARAM, l: LPARAM
             APPBAR_UPDATE => {
                 if w == ABN_FULLSCREENAPP as usize {
                     state.native_fullscreen = (l != 0).then(|| GetForegroundWindow() as usize);
-                    SetWindowPos(
-                        hwnd,
-                        if l != 0 { HWND_BOTTOM } else { HWND_TOPMOST },
-                        0,
-                        0,
-                        0,
-                        0,
-                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-                    );
+                    // Treat Explorer's notification as a hint. The fullscreen
+                    // check also considers monitor bounds and window style.
                     refresh_fullscreen(state);
                 }
                 if w == ABN_POSCHANGED as usize {
@@ -5582,7 +5588,10 @@ unsafe fn pause_native_taskbars(state: &mut State, window: HWND) {
         }
         let mut pid = 0;
         let thread = GetWindowThreadProcessId(window, &mut pid);
-        if thread == 0 || pid == std::process::id() {
+        if thread == 0
+            || window == state.hwnd
+            || (pid == std::process::id() && GetAncestor(window, GA_ROOTOWNER) != state.hwnd)
+        {
             return;
         }
         resume_native_taskbars(state);
