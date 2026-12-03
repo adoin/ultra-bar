@@ -1,6 +1,6 @@
 //! One upper-left light: raised outer shadows and recessed inner shadows.
 //! Raster tiles cache shadows and a thin accent outline; no per-frame lighting work.
-use crate::settings::ActiveStyle;
+use crate::settings::{ActiveStyle, ITEM_GAP};
 use crate::visual::text::draw_text as DrawTextW;
 use crate::visual::{
     Surface,
@@ -22,9 +22,10 @@ struct Key {
 struct Tile {
     width: i32,
     height: i32,
-    pad: i32,
+    vertical_pad: i32,
     pixels: Vec<u32>,
 }
+const SIDE_PAD: i32 = ITEM_GAP / 2;
 thread_local! {static CACHE:RefCell<VecDeque<(Key,Rc<Tile>)>>=const{RefCell::new(VecDeque::new())};}
 #[derive(Clone, Copy)]
 struct Material {
@@ -112,8 +113,14 @@ fn sample(key: Key, mat: Material, x: f64, y: f64) -> u32 {
     let blur = if key.pressed { 3.0 } else { 2.3 } * scale * size;
     let mut pixel = Pixel::new(mat.background, 148. / 255.);
     if !key.pressed {
-        let dark = blurred_inside(sdf(x - offset, y - offset), blur) * (1. - coverage) * 0.72;
-        let light = blurred_inside(sdf(x + offset, y + offset), blur) * (1. - coverage) * 0.30;
+        // Each tile owns half of the gap. Fade the shadow into that half
+        // without spilling into the adjacent tile or drawing a hard edge.
+        let outside = (-x).max(x - width).max(0.);
+        let edge = (1. - outside / f64::from(SIDE_PAD.max(1))).clamp(0., 1.);
+        let dark =
+            blurred_inside(sdf(x - offset, y - offset), blur) * (1. - coverage) * 0.72 * edge;
+        let light =
+            blurred_inside(sdf(x + offset, y + offset), blur) * (1. - coverage) * 0.30 * edge;
         if dark + light < 0.002 && coverage == 0. {
             return 0;
         }
@@ -205,9 +212,9 @@ fn sample(key: Key, mat: Material, x: f64, y: f64) -> u32 {
     pixel.rgba()
 }
 fn generate(key: Key) -> Tile {
-    let pad = (5. * key.dpi as f64 / 96.).ceil() as i32;
-    let width = key.width + pad * 2;
-    let height = key.height + pad * 2;
+    let vertical_pad = (5. * key.dpi as f64 / 96.).ceil() as i32;
+    let width = key.width + SIDE_PAD * 2;
+    let height = key.height + vertical_pad * 2;
     let mat = material(key.accent);
     let mut pixels = Vec::with_capacity((width * height) as usize);
     for y in 0..height {
@@ -215,15 +222,15 @@ fn generate(key: Key) -> Tile {
             pixels.push(sample(
                 key,
                 mat,
-                (x - pad) as f64 + 0.5,
-                (y - pad) as f64 + 0.5,
+                (x - SIDE_PAD) as f64 + 0.5,
+                (y - vertical_pad) as f64 + 0.5,
             ));
         }
     }
     Tile {
         width,
         height,
-        pad,
+        vertical_pad,
         pixels,
     }
 }
@@ -301,8 +308,8 @@ pub unsafe fn draw(
             tile
         });
         surface.effect(
-            rect.left - tile.pad,
-            rect.top - tile.pad,
+            rect.left - SIDE_PAD,
+            rect.top - tile.vertical_pad,
             tile.width,
             tile.height,
             &tile.pixels,
@@ -401,6 +408,69 @@ pub unsafe fn smoke(directory: &std::path::Path) -> anyhow::Result<()> {
 mod tests {
     use super::*;
     #[test]
+    fn adjacent_task_reliefs_do_not_overpaint_each_other() {
+        unsafe {
+            for dpi in [96, 144, 192] {
+                let width = 24 * dpi / 96;
+                let height = 24 * dpi / 96;
+                let first = RECT {
+                    left: 8,
+                    top: 8,
+                    right: 8 + width,
+                    bottom: 8 + height,
+                };
+                let second = RECT {
+                    left: first.right + ITEM_GAP,
+                    right: first.right + ITEM_GAP + width,
+                    ..first
+                };
+                for pressed in [false, true] {
+                    let render = |reversed| {
+                        let surface = Surface::new(second.right + 8, first.bottom + 8).unwrap();
+                        let area = RECT {
+                            left: 0,
+                            top: 0,
+                            right: second.right + 8,
+                            bottom: first.bottom + 8,
+                        };
+                        FillRect(surface.dc, &area, theme::background_brush());
+                        let left = || {
+                            draw(
+                                &surface,
+                                &first,
+                                dpi,
+                                pressed,
+                                ActiveStyle::Underline,
+                                false,
+                                false,
+                            )
+                        };
+                        let right = || {
+                            draw(
+                                &surface,
+                                &second,
+                                dpi,
+                                false,
+                                ActiveStyle::Underline,
+                                true,
+                                true,
+                            )
+                        };
+                        if reversed {
+                            right();
+                            left();
+                        } else {
+                            left();
+                            right();
+                        }
+                        surface.straight_pixels(true)
+                    };
+                    assert_eq!(render(false), render(true), "dpi={dpi}, pressed={pressed}");
+                }
+            }
+        }
+    }
+    #[test]
     fn icons_fit_and_share_the_cavity_center_for_both_sizes_and_all_indicators() {
         for dpi in [96, 120, 144, 192] {
             let unit = |value| value * dpi / 96;
@@ -455,7 +525,7 @@ mod tests {
         let recessed = key(true);
         let mat = material(raised.accent);
         assert!(
-            light(sample(raised, mat, -1., 16.)) > light(sample(raised, mat, 101., 16.)),
+            light(sample(raised, mat, -0.5, 16.)) > light(sample(raised, mat, 100.5, 16.)),
             "raised left side receives reflected light"
         );
         assert!(
