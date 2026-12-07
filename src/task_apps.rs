@@ -251,6 +251,11 @@ pub fn process_path(hwnd: HWND) -> String {
     unsafe {
         let mut pid = 0;
         GetWindowThreadProcessId(hwnd, &mut pid);
+        process_path_by_pid(pid)
+    }
+}
+pub fn process_path_by_pid(pid: u32) -> String {
+    unsafe {
         let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
         if process.is_null() {
             return String::new();

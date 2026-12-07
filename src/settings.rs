@@ -75,6 +75,9 @@ pub struct Settings {
     pub font_family: String,
     pub startup_enabled: bool,
     pub hide_fullscreen: bool,
+    pub suspend_running: String,
+    pub suspend_foreground: String,
+    pub fullscreen_games: String,
     pub auto_check_updates: bool,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub explorer_folders: Vec<PathBuf>,
@@ -91,6 +94,9 @@ impl Default for Settings {
             font_family: "Segoe UI".into(),
             startup_enabled: true,
             hide_fullscreen: true,
+            suspend_running: String::new(),
+            suspend_foreground: String::new(),
+            fullscreen_games: "dota2.exe".into(),
             auto_check_updates: true,
             explorer_folders: Vec::new(),
         }

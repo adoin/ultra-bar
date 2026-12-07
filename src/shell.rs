@@ -43,6 +43,8 @@ const CLOCK_UPDATE: u32 = WM_APP + 7;
 const ENVIRONMENT_UPDATE: u32 = WM_APP + 20;
 const FULLSCREEN_UPDATE: u32 = WM_APP + 60;
 const EXTERNAL_MOVE: u32 = WM_APP + 61;
+const SUSPEND_RULES_CHANGED: u32 = WM_APP + 62;
+const RESUME_HOTKEY: i32 = 0x5342;
 static FULLSCREEN_PENDING: AtomicBool = AtomicBool::new(false);
 const ENV_LAYOUT: u32 = 1;
 const ENV_GLASS: u32 = 2;
@@ -143,6 +145,12 @@ struct State {
     tray_drag: Option<(String, POINT, bool)>,
     tray_ghost: Option<tray::drag_image::Ghost>,
     fullscreen_hidden: bool,
+    manual_suspend: bool,
+    running_hit: bool,
+    running_rules: Vec<String>,
+    foreground_rules: Vec<String>,
+    game_rules: Vec<String>,
+    reserved_work: Option<RECT>,
     native_fullscreen: Option<usize>,
     fullscreen_windows: Vec<(usize, u32)>,
     tray_rect: RECT,
@@ -299,6 +307,12 @@ pub fn run(options: Options) -> Result<()> {
             tray_drag: None,
             tray_ghost: None,
             fullscreen_hidden: false,
+            manual_suspend: false,
+            running_hit: false,
+            running_rules: vec![],
+            foreground_rules: vec![],
+            game_rules: vec![],
+            reserved_work: None,
             native_fullscreen: None,
             fullscreen_windows: vec![],
             tray_rect: zeroed(),
@@ -487,9 +501,8 @@ pub fn run(options: Options) -> Result<()> {
             }
             state.appbar = true;
         }
-        state.fullscreen_hidden = !state.isolated
-            && state.settings.hide_fullscreen
-            && crate::fullscreen::active(hwnd, None);
+        load_suspend_rules(&mut state);
+        refresh_fullscreen(&mut state);
         position(&mut state);
         if let Some(directory) = options.visual_smoke {
             let result = smoke_taskbar(&mut state, &directory);
@@ -681,9 +694,22 @@ unsafe fn set_font(state: &mut State) {
 }
 unsafe fn refresh_fullscreen(state: &mut State) {
     unsafe {
+        let foreground_hit = !state.foreground_rules.is_empty()
+            && crate::fullscreen::matches_program(
+                &state.foreground_rules,
+                &crate::task_apps::process_path(GetForegroundWindow()),
+            );
         let hidden = !state.isolated
-            && state.settings.hide_fullscreen
-            && crate::fullscreen::active(state.hwnd, state.native_fullscreen);
+            && (state.manual_suspend
+                || state.running_hit
+                || foreground_hit
+                || (state.settings.hide_fullscreen
+                    && crate::fullscreen::active(
+                        state.hwnd,
+                        state.native_fullscreen,
+                        &state.game_rules,
+                        state.reserved_work,
+                    )));
         if hidden == state.fullscreen_hidden {
             if !hidden
                 && IsWindowVisible(state.hwnd) != 0
@@ -701,6 +727,16 @@ unsafe fn refresh_fullscreen(state: &mut State) {
             }
             return;
         }
+        if !hidden && state.original_taskbar_state.is_some() && !state.appbar {
+            let mut data: APPBARDATA = zeroed();
+            data.cbSize = size_of::<APPBARDATA>() as _;
+            data.hWnd = state.hwnd;
+            data.uCallbackMessage = APPBAR_UPDATE;
+            if SHAppBarMessage(ABM_NEW, &mut data) == 0 {
+                return;
+            }
+            state.appbar = true;
+        }
         state.fullscreen_hidden = hidden;
         if hidden {
             if let Some(popup) = &mut state.tray_popup {
@@ -717,7 +753,24 @@ unsafe fn refresh_fullscreen(state: &mut State) {
             }
             state.fullscreen_windows = crate::fullscreen::hide_owned(state.hwnd);
             ShowWindow(state.hwnd, SW_HIDE);
+            if state.appbar {
+                let mut info: MONITORINFO = zeroed();
+                info.cbSize = size_of::<MONITORINFO>() as _;
+                state.reserved_work = (GetMonitorInfoW(
+                    MonitorFromWindow(state.hwnd, MONITOR_DEFAULTTOPRIMARY),
+                    &mut info,
+                ) != 0)
+                    .then_some(info.rcWork);
+                let mut data: APPBARDATA = zeroed();
+                data.cbSize = size_of::<APPBARDATA>() as _;
+                data.hWnd = state.hwnd;
+                SHAppBarMessage(ABM_REMOVE, &mut data);
+                state.appbar = false;
+                state.appbar_positioned = false;
+            }
         } else {
+            state.reserved_work = None;
+            position(state);
             SetWindowPos(
                 state.hwnd,
                 HWND_TOPMOST,
@@ -735,8 +788,113 @@ unsafe fn refresh_fullscreen(state: &mut State) {
         ultra_bar_native_ui::diagnostics::event(
             "shell",
             "fullscreen.visibility",
-            serde_json::json!({"hidden":hidden,"foreground":GetForegroundWindow() as usize}),
+            serde_json::json!({"hidden":hidden,"foreground":GetForegroundWindow() as usize,
+                "manual":state.manual_suspend,"running_rule":state.running_hit,
+                "foreground_rule":foreground_hit,"appbar_registered":state.appbar}),
         );
+    }
+}
+fn load_suspend_rules(state: &mut State) {
+    let parse = |text: &str| {
+        crate::fullscreen::parse_rules(text).unwrap_or_else(|error| {
+            eprintln!("[suspend] invalid rule list: {error:#}");
+            vec![]
+        })
+    };
+    state.running_rules = parse(&state.settings.suspend_running);
+    state.foreground_rules = parse(&state.settings.suspend_foreground);
+    state.game_rules = parse(&state.settings.fullscreen_games);
+    state.running_hit =
+        crate::fullscreen::running_match(&state.running_rules).unwrap_or(state.running_hit);
+}
+
+fn edit_suspend_rules(state: &mut State) {
+    use ultra_bar_plugin_sdk::editors::{Field, Form, Kind, OptionItem};
+    let mut picker = Field::new("pick", "添加运行中的全屏游戏", Kind::Select, "");
+    picker.options.push(OptionItem {
+        value: String::new(),
+        label: "不添加".into(),
+    });
+    for task in &state.tasks {
+        if !task.windows.is_empty()
+            && std::path::Path::new(&task.executable).is_absolute()
+            && !picker
+                .options
+                .iter()
+                .any(|option| option.value.eq_ignore_ascii_case(&task.executable))
+        {
+            picker.options.push(OptionItem {
+                value: task.executable.clone(),
+                label: task.executable.clone(),
+            });
+        }
+    }
+    let owner = state.hwnd as usize;
+    let result = state.editors.open_local(
+        Form {
+            session: 1,
+            title: "挂起与全屏规则".into(),
+            can_delete: false,
+            fields: vec![
+                Field::new(
+                    "running",
+                    "运行时挂起（分号分隔）",
+                    Kind::Text,
+                    &state.settings.suspend_running,
+                ),
+                Field::new(
+                    "foreground",
+                    "前台时挂起（分号分隔）",
+                    Kind::Text,
+                    &state.settings.suspend_foreground,
+                ),
+                Field::new(
+                    "games",
+                    "无边框全屏游戏（分号分隔）",
+                    Kind::Text,
+                    &state.settings.fullscreen_games,
+                ),
+                picker,
+            ],
+        },
+        move |values| {
+            let mut settings = Settings::load();
+            settings.suspend_running = values.get("running").context("缺少运行时规则")?.clone();
+            settings.suspend_foreground = values.get("foreground").context("缺少前台规则")?.clone();
+            settings.fullscreen_games = values.get("games").context("缺少游戏规则")?.clone();
+            let running = crate::fullscreen::parse_rules(&settings.suspend_running)?;
+            anyhow::ensure!(
+                !crate::fullscreen::matches_program(
+                    &running,
+                    &std::env::current_exe()?.to_string_lossy()
+                ),
+                "运行时挂起不能包含 Ultra Bar 自身"
+            );
+            crate::fullscreen::parse_rules(&settings.suspend_foreground)?;
+            let games = crate::fullscreen::parse_rules(&settings.fullscreen_games)?;
+            if let Some(path) = values.get("pick").filter(|p| !p.is_empty())
+                && !crate::fullscreen::matches_program(&games, path)
+            {
+                let existing = settings.fullscreen_games.trim().trim_end_matches(';');
+                settings.fullscreen_games = if existing.is_empty() {
+                    format!("\"{path}\"")
+                } else {
+                    format!("{existing};\"{path}\"")
+                };
+                crate::fullscreen::parse_rules(&settings.fullscreen_games)?;
+            }
+            settings.save()?;
+            unsafe {
+                PostMessageW(owner as HWND, SUSPEND_RULES_CHANGED, 0, 0);
+            }
+            Ok(())
+        },
+    );
+    if let Err(error) = result {
+        app_error(state.hwnd, &error);
+    }
+    unsafe {
+        PostMessageW(state.hwnd, crate::editors::UPDATE, 0, 0);
     }
 }
 fn show_font_picker(state: &mut State) {
@@ -990,6 +1148,9 @@ impl Drop for PositionGuard {
     }
 }
 unsafe fn position(state: &mut State) {
+    if state.fullscreen_hidden {
+        return;
+    }
     let Some(_guard) = PositionGuard::enter() else {
         return;
     };
@@ -2294,6 +2455,19 @@ unsafe extern "system" fn wndproc(hwnd: HWND, message: u32, w: WPARAM, l: LPARAM
             return 1;
         }
         match message {
+            SUSPEND_RULES_CHANGED => {
+                state.settings = Settings::load();
+                load_suspend_rules(state);
+                refresh_settings(state);
+                refresh_fullscreen(state);
+                0
+            }
+            WM_HOTKEY if w == RESUME_HOTKEY as usize => {
+                UnregisterHotKey(hwnd, RESUME_HOTKEY);
+                state.manual_suspend = false;
+                refresh_fullscreen(state);
+                0
+            }
             FULLSCREEN_UPDATE => {
                 FULLSCREEN_PENDING.store(false, Ordering::Relaxed);
                 refresh_fullscreen(state);
@@ -2473,6 +2647,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, message: u32, w: WPARAM, l: LPARAM
                     return 0;
                 }
                 if w == 1 {
+                    if !state.running_rules.is_empty()
+                        && let Some(hit) = crate::fullscreen::running_match(&state.running_rules)
+                    {
+                        state.running_hit = hit;
+                    }
                     if let Some(moving) = &state.native_move {
                         let mut info = GUITHREADINFO {
                             cbSize: size_of::<GUITHREADINFO>() as u32,
@@ -3073,6 +3252,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, message: u32, w: WPARAM, l: LPARAM
                         Item::command(Target::TaskbarCommand(1), "显示桌面", "\u{e7f4}", true),
                         Item::command(Target::SettingsCommand(0), "设置", "\u{e713}", true),
                         Item::command(Target::SettingsCommand(10), "插件中心", "\u{e8f1}", true),
+                        Item::command(
+                            Target::TaskbarCommand(2),
+                            "挂起任务栏（Ctrl+Alt+B 恢复）",
+                            "\u{e769}",
+                            true,
+                        ),
                         Item::command(
                             Target::SettingsCommand(13),
                             "同步系统固定应用",
@@ -4740,6 +4925,8 @@ fn settings_snapshot(state: &State) -> crate::settings_window::Snapshot {
                     },
                 ),
                 row(13, "同步系统固定应用", ""),
+                row(43, "挂起与全屏规则", "运行时挂起、前台时挂起和无边框游戏"),
+                row(44, "手动挂起任务栏", "Ctrl+Alt+B 恢复"),
             ],
             vec![
                 row(
@@ -4920,6 +5107,14 @@ unsafe fn settings_action(state: &mut State, result: usize) {
         serde_json::json!({"command":result}),
     );
     unsafe {
+        if result == 44 {
+            taskbar_command(state, 2);
+            return;
+        }
+        if result == 43 {
+            edit_suspend_rules(state);
+            return;
+        }
         if result == 0 {
             show_settings(state);
             return;
@@ -5464,6 +5659,23 @@ unsafe fn taskbar_command(state: &mut State, command: usize) {
                 }
             }
             1 => shortcut(&[VK_LWIN, b'D' as u16]),
+            2 => {
+                if RegisterHotKey(
+                    state.hwnd,
+                    RESUME_HOTKEY,
+                    MOD_CONTROL | MOD_ALT | MOD_NOREPEAT,
+                    u32::from(b'B'),
+                ) == 0
+                {
+                    app_error(
+                        state.hwnd,
+                        &anyhow::anyhow!("恢复快捷键 Ctrl+Alt+B 已被占用，无法手动挂起"),
+                    );
+                    return;
+                }
+                state.manual_suspend = true;
+                refresh_fullscreen(state);
+            }
             _ => {}
         }
     }

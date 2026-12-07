@@ -1,5 +1,97 @@
 //! Monitor-scoped fullscreen detection, including borderless games.
+use anyhow::{Result, ensure};
 use std::mem::zeroed;
+use windows_sys::Win32::System::Diagnostics::ToolHelp::*;
+
+pub fn parse_rules(text: &str) -> Result<Vec<String>> {
+    let mut rules = Vec::new();
+    let mut rest = text.trim();
+    while !rest.is_empty() {
+        let value;
+        if let Some(quoted) = rest.strip_prefix('"') {
+            let Some((name, tail)) = quoted.split_once('"') else {
+                anyhow::bail!("缺少结束双引号");
+            };
+            value = name;
+            rest = tail.trim_start();
+            ensure!(rest.is_empty() || rest.starts_with(';'), "双引号后需要分号");
+        } else {
+            let end = rest.find(';').unwrap_or(rest.len());
+            value = rest[..end].trim();
+            rest = &rest[end..];
+            ensure!(
+                value
+                    .chars()
+                    .all(|c| c.is_alphanumeric() || matches!(c, '_' | '.')),
+                "含特殊字符的程序名或路径须用双引号包住"
+            );
+        }
+        if !value.is_empty() {
+            let rule = crate::task_apps::normalize(value);
+            ensure!(
+                rule.ends_with(".exe")
+                    && !rule.contains(['*', '?', '"'])
+                    && !rule.chars().any(char::is_control),
+                "请输入完整的 .exe 程序名或路径"
+            );
+            ensure!(
+                !rule.contains('\\') || std::path::Path::new(&rule).is_absolute(),
+                "程序路径须为绝对路径"
+            );
+            if !rules.contains(&rule) {
+                rules.push(rule);
+            }
+        }
+        rest = rest.strip_prefix(';').unwrap_or(rest).trim_start();
+    }
+    Ok(rules)
+}
+
+pub fn matches_program(rules: &[String], path: &str) -> bool {
+    let path = crate::task_apps::normalize(path);
+    let basename = path.rsplit('\\').next().unwrap_or("");
+    rules.iter().any(|rule| rule == &path || rule == basename)
+}
+
+pub fn running_match(rules: &[String]) -> Option<bool> {
+    if rules.is_empty() {
+        return Some(false);
+    }
+    unsafe {
+        let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snapshot == INVALID_HANDLE_VALUE {
+            return None;
+        }
+        let mut entry: PROCESSENTRY32W = zeroed();
+        entry.dwSize = size_of::<PROCESSENTRY32W>() as u32;
+        let mut more = Process32FirstW(snapshot, &mut entry);
+        let mut found = false;
+        while more != 0 {
+            let len = entry
+                .szExeFile
+                .iter()
+                .position(|c| *c == 0)
+                .unwrap_or(entry.szExeFile.len());
+            let name = String::from_utf16_lossy(&entry.szExeFile[..len]).to_lowercase();
+            if rules.contains(&name)
+                || (rules
+                    .iter()
+                    .any(|r| r.rsplit_once('\\').is_some_and(|(_, file)| file == name))
+                    && matches_program(
+                        rules,
+                        &crate::task_apps::process_path_by_pid(entry.th32ProcessID),
+                    ))
+            {
+                found = true;
+                break;
+            }
+            more = Process32NextW(snapshot, &mut entry);
+        }
+        let complete = found || GetLastError() == ERROR_NO_MORE_FILES;
+        CloseHandle(snapshot);
+        complete.then_some(found)
+    }
+}
 use windows_sys::Win32::{
     Foundation::*,
     Graphics::{Dwm::*, Gdi::*},
@@ -69,7 +161,12 @@ pub unsafe fn restore_owned(owner: HWND, windows: Vec<(usize, u32)>) {
         }
     }
 }
-pub unsafe fn active(owner: HWND, native: Option<usize>) -> bool {
+pub unsafe fn active(
+    owner: HWND,
+    native: Option<usize>,
+    games: &[String],
+    reserved_work: Option<RECT>,
+) -> bool {
     unsafe {
         let window = GetAncestor(GetForegroundWindow(), GA_ROOT);
         if window.is_null()
@@ -144,17 +241,42 @@ pub unsafe fn active(owner: HWND, native: Option<usize>) -> bool {
         {
             rect = bounds;
         }
-        covers(
-            rect,
-            info.rcMonitor,
-            GetWindowLongPtrW(window, GWL_STYLE) as u32 & WS_CAPTION == WS_CAPTION,
-            false,
-        )
+        let style = GetWindowLongPtrW(window, GWL_STYLE) as u32;
+        let captioned = style & WS_CAPTION == WS_CAPTION;
+        if covers(rect, info.rcMonitor, captioned, false)
+            && (IsZoomed(window) == 0
+                || style & WS_THICKFRAME == 0
+                || (!games.is_empty()
+                    && matches_program(games, &crate::task_apps::process_path(window))))
+        {
+            return true;
+        }
+        let work = reserved_work.unwrap_or(info.rcWork);
+        !captioned
+            && work.bottom < info.rcMonitor.bottom
+            && (rect.bottom - work.bottom).abs() <= 2
+            && (rect.left - info.rcMonitor.left).abs() <= 2
+            && (rect.right - info.rcMonitor.right).abs() <= 2
+            && (rect.top - info.rcMonitor.top).abs() <= 2
+            && !games.is_empty()
+            && matches_program(games, &crate::task_apps::process_path(window))
     }
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn program_rules_parse_quotes_and_match_exact_names_or_paths() {
+        let rules =
+            parse_rules(r#"dota2.exe;"test-agent.exe";"D:\game; files\client.exe";"#).unwrap();
+        assert!(matches_program(&rules, r"C:\Steam\DOTA2.exe"));
+        assert!(matches_program(&rules, r"D:\game; files\CLIENT.exe"));
+        assert!(!matches_program(&rules, r"C:\other\client.exe"));
+        assert!(!matches_program(&rules, r"C:\notdota2.exe"));
+        for invalid in [r#""open.exe"#, "test-agent.exe", r#""a.exe"x"#] {
+            assert!(parse_rules(invalid).is_err());
+        }
+    }
     #[test]
     fn fullscreen_temporarily_hides_editors_without_destroying_their_drafts() {
         unsafe {
