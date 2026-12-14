@@ -145,6 +145,7 @@ struct State {
     tray_drag: Option<(String, POINT, bool)>,
     tray_ghost: Option<tray::drag_image::Ghost>,
     fullscreen_hidden: bool,
+    start_open: bool,
     manual_suspend: bool,
     running_hit: bool,
     running_rules: Vec<String>,
@@ -307,6 +308,7 @@ pub fn run(options: Options) -> Result<()> {
             tray_drag: None,
             tray_ghost: None,
             fullscreen_hidden: false,
+            start_open: false,
             manual_suspend: false,
             running_hit: false,
             running_rules: vec![],
@@ -692,13 +694,65 @@ unsafe fn set_font(state: &mut State) {
         );
     }
 }
+fn start_host(path: &str) -> bool {
+    let name = path.rsplit(['\\', '/']).next().unwrap_or_default();
+    [
+        "StartMenuExperienceHost.exe",
+        "SearchHost.exe",
+        "SearchApp.exe",
+        "SearchUI.exe",
+    ]
+    .iter()
+    .any(|host| name.eq_ignore_ascii_case(host))
+}
+
 unsafe fn refresh_fullscreen(state: &mut State) {
     unsafe {
+        let foreground = GetForegroundWindow();
+        let takeover = state.original_taskbar_state.is_some();
+        // Start can briefly leave the foreground empty or on Explorer's bar.
+        if takeover
+            && state.fullscreen_hidden
+            && (foreground.is_null() || state.hidden.contains(&foreground))
+        {
+            return;
+        }
+        let path = if takeover || !state.foreground_rules.is_empty() {
+            crate::task_apps::process_path(foreground)
+        } else {
+            String::new()
+        };
+        // Win and the Start button (Ctrl+Esc) share the system flyout.
+        // Its focus change must never re-register an AppBar over a game.
+        if takeover && start_host(&path) {
+            if !state.start_open {
+                let owner = wide(NATIVE_OWNER_PROPERTY);
+                state.start_open = true;
+                for &native in &state.hidden {
+                    if GetPropW(native, owner.as_ptr()) as usize == std::process::id() as usize {
+                        hide_native(native);
+                    }
+                }
+                if state.fullscreen_hidden {
+                    position(state);
+                } else {
+                    SetWindowPos(
+                        state.hwnd,
+                        HWND_TOPMOST,
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                    );
+                }
+            }
+            return;
+        }
+        let closing_overlay = state.start_open && state.fullscreen_hidden;
+        state.start_open = false;
         let foreground_hit = !state.foreground_rules.is_empty()
-            && crate::fullscreen::matches_program(
-                &state.foreground_rules,
-                &crate::task_apps::process_path(GetForegroundWindow()),
-            );
+            && crate::fullscreen::matches_program(&state.foreground_rules, &path);
         let hidden = !state.isolated
             && (state.manual_suspend
                 || state.running_hit
@@ -711,6 +765,9 @@ unsafe fn refresh_fullscreen(state: &mut State) {
                         state.reserved_work,
                     )));
         if hidden == state.fullscreen_hidden {
+            if closing_overlay {
+                ShowWindow(state.hwnd, SW_HIDE);
+            }
             if !hidden
                 && IsWindowVisible(state.hwnd) != 0
                 && GetWindowLongPtrW(state.hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST as isize == 0
@@ -998,6 +1055,65 @@ fn same_rect(a: RECT, b: RECT) -> bool {
 mod takeover_tests {
     use super::*;
     #[test]
+    fn start_and_search_share_the_same_bar() {
+        for path in [
+            r"C:\Windows\SystemApps\Microsoft.Windows.Search\SearchApp.exe",
+            "STARTMENUEXPERIENCEHOST.EXE",
+            "SearchHost.exe",
+            "SearchUI.exe",
+        ] {
+            assert!(start_host(path));
+        }
+        for path in [
+            "explorer.exe",
+            "ShellExperienceHost.exe",
+            "MySearchApp.exe",
+            "",
+        ] {
+            assert!(!start_host(path));
+        }
+    }
+
+    #[test]
+    fn overlay_preserves_foreground_and_work_area() {
+        unsafe {
+            let hwnd = CreateWindowExW(
+                WS_EX_TOOLWINDOW | WS_EX_LAYERED | WS_EX_TRANSPARENT,
+                wide("STATIC").as_ptr(),
+                null(),
+                WS_POPUP,
+                0,
+                0,
+                1,
+                1,
+                null_mut(),
+                null_mut(),
+                GetModuleHandleW(null()),
+                null(),
+            );
+            assert!(!hwnd.is_null());
+            assert_ne!(SetLayeredWindowAttributes(hwnd, 0, 0, LWA_ALPHA), 0);
+            let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTOPRIMARY);
+            let mut info = MONITORINFO {
+                cbSize: size_of::<MONITORINFO>() as u32,
+                ..zeroed()
+            };
+            assert_ne!(GetMonitorInfoW(monitor, &mut info), 0);
+            let work = info.rcWork;
+            let foreground = GetForegroundWindow();
+            assert!(show_overlay(hwnd, info.rcMonitor, 40));
+            assert_ne!(IsWindowVisible(hwnd), 0);
+            assert_eq!(GetForegroundWindow(), foreground);
+            let mut rect = RECT::default();
+            assert_ne!(GetWindowRect(hwnd, &mut rect), 0);
+            assert_eq!(rect.bottom, info.rcMonitor.bottom);
+            assert_eq!(rect.top, rect.bottom - 40);
+            assert_ne!(GetMonitorInfoW(monitor, &mut info), 0);
+            assert!(same_rect(work, info.rcWork));
+            DestroyWindow(hwnd);
+        }
+    }
+    #[test]
     fn environment_notifications_coalesce_and_cannot_schedule_themselves_recursively() {
         let mut refresh = EnvironmentRefresh::default();
         assert!(refresh.queue(ENV_PAINT, false));
@@ -1147,8 +1263,22 @@ impl Drop for PositionGuard {
         POSITIONING.with(|p| p.set(false));
     }
 }
+unsafe fn show_overlay(hwnd: HWND, monitor: RECT, height: i32) -> bool {
+    unsafe {
+        SetWindowPos(
+            hwnd,
+            HWND_TOPMOST,
+            monitor.left,
+            monitor.bottom - height,
+            monitor.right - monitor.left,
+            height,
+            SWP_NOACTIVATE | SWP_SHOWWINDOW,
+        ) != 0
+    }
+}
+
 unsafe fn position(state: &mut State) {
-    if state.fullscreen_hidden {
+    if state.fullscreen_hidden && !state.start_open {
         return;
     }
     let Some(_guard) = PositionGuard::enter() else {
@@ -1162,6 +1292,13 @@ unsafe fn position(state: &mut State) {
             return;
         }
         let height = state.settings.size.height() * state.dpi / 96;
+        if state.fullscreen_hidden {
+            if !show_overlay(state.hwnd, info.rcMonitor, height) {
+                state.start_open = false;
+            }
+            InvalidateRect(state.hwnd, null(), 0);
+            return;
+        }
         let mut rect = info.rcMonitor;
         rect.top = rect.bottom - height;
         let mut current: RECT = zeroed();
@@ -1198,12 +1335,7 @@ unsafe fn position(state: &mut State) {
                 rect.top,
                 rect.right - rect.left,
                 rect.bottom - rect.top,
-                SWP_NOACTIVATE
-                    | if state.isolated || state.fullscreen_hidden {
-                        0
-                    } else {
-                        SWP_SHOWWINDOW
-                    },
+                SWP_NOACTIVATE | if state.isolated { 0 } else { SWP_SHOWWINDOW },
             );
         }
         InvalidateRect(state.hwnd, null(), 0);
