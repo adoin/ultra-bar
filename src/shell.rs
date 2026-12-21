@@ -2910,6 +2910,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, message: u32, w: WPARAM, l: LPARAM
                 if TASKS_DIRTY.swap(false, Ordering::Relaxed) {
                     changed |= refresh_tasks(state);
                 }
+                let now = Instant::now();
+                for task in &mut state.tasks {
+                    changed |= task.icon.retry_package(now);
+                }
                 let active_key = state
                     .tasks
                     .iter()
@@ -5177,6 +5181,11 @@ unsafe fn updates_busy(state: &State) -> bool {
 }
 unsafe fn poll_updates(state: &mut State) {
     unsafe {
+        // The update worker clears the installer once the wizard has opened.
+        // A cancelled wizard must not suppress notifications for later versions.
+        if state.updates.snapshot.installer.is_none() {
+            state.installer_started = None;
+        }
         if state.updates.snapshot.main.is_none() && state.updates.snapshot.installer.is_none() {
             return;
         }
@@ -5199,9 +5208,10 @@ unsafe fn poll_updates(state: &mut State) {
                 SW_SHOWNORMAL,
             );
             if result as usize > 32 {
+                // PrepareToInstall requests a path-scoped shutdown. Keep the
+                // bar running while the wizard is open or if it is cancelled.
                 state.installer_started = Some(path);
                 state.updates.installer_started();
-                PostMessageW(state.hwnd, crate::lifecycle::exit_message(), 0, 0);
             } else {
                 state.installer_started = Some(path);
                 crate::visual::diagnostics::event(

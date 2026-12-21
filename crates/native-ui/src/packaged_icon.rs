@@ -143,13 +143,21 @@ static CACHE: Mutex<Cache> = Mutex::new(VecDeque::new());
 
 pub fn asset(id: &str, pixels: u32, light: bool) -> Option<PathBuf> {
     let key = (id.to_owned(), pixels, light);
-    if let Some((_, _, path)) = CACHE
+    let cached = CACHE
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .iter()
         .find(|(k, at, _)| *k == key && at.elapsed() < Duration::from_secs(60))
+        .map(|(_, at, path)| (*at, path.clone()));
+    // Package updates replace the versioned directory without changing the
+    // app ID. Check outside the lock and let transient misses expire quickly.
+    if let Some((at, path)) = cached
+        && path.as_ref().map_or_else(
+            || at.elapsed() < Duration::from_secs(2),
+            |file| file.is_file(),
+        )
     {
-        return path.clone();
+        return path;
     }
     let find = || {
         let (family, app) = id.split_once('!')?;
@@ -297,7 +305,19 @@ pub(crate) unsafe fn load(id: &str, pixels: u32) -> Option<HICON> {
             return None;
         }
         let _apartment = Apartment(hr >= 0);
-        decode(&path, pixels)
+        let icon = decode(&path, pixels);
+        if icon.is_none() {
+            CACHE
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .retain(|(_, _, file)| file.as_ref() != Some(&path));
+            crate::diagnostics::event(
+                "render",
+                "icon.packaged_decode_failed",
+                serde_json::json!({"app_id":id,"asset":path,"pixels":pixels}),
+            );
+        }
+        icon
     }
 }
 
@@ -349,6 +369,36 @@ pub(crate) unsafe fn for_window(hwnd: HWND, pixels: u32) -> Option<HICON> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn stale_package_icon_retries_once_after_shell_fallback() {
+        let installed = std::env::var("ULTRA_BAR_TEST_PACKAGED_APP").ok();
+        let id = installed
+            .as_deref()
+            .unwrap_or("Missing.Package_0000000000000!App");
+        let seed = |path: PathBuf| {
+            let mut cache = CACHE.lock().unwrap();
+            for light in [false, true] {
+                cache.push_front((
+                    (id.to_owned(), 16, light),
+                    Instant::now(),
+                    Some(path.clone()),
+                ));
+            }
+        };
+        // A readable non-image models a package asset failing during decode.
+        seed(std::env::current_exe().unwrap());
+        let mut icon =
+            unsafe { crate::AppIcon::from_file(&format!("shell:AppsFolder\\{id}"), 96, 16) };
+        let now = Instant::now();
+        assert!(icon.package_retry.is_some());
+        assert!(!unsafe { icon.retry_package(now) });
+        seed(std::env::current_exe().unwrap().join("removed.png"));
+        let later = now + Duration::from_secs(4);
+        assert_eq!(unsafe { icon.retry_package(later) }, installed.is_some());
+        assert!(!icon.handle.is_null());
+        assert!(!unsafe { icon.retry_package(later + Duration::from_secs(10)) });
+        CACHE.lock().unwrap().retain(|(key, _, _)| key.0 != id);
+    }
     #[test]
     fn chooses_the_application_logo_and_rejects_escape_paths() {
         let xml = r#"<Package><Application Id="Other"><v:VisualElements Square44x44Logo="Other.png"/></Application><Application Id="App"><v:VisualElements Square44x44Logo="Assets\Logo.png"/></Application></Package>"#;

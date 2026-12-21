@@ -35,6 +35,7 @@ pub fn wide(text: &str) -> Vec<u16> {
 pub struct AppIcon {
     original: usize,
     pub handle: HICON,
+    package_retry: Option<Box<(std::time::Instant, String, u32)>>,
 }
 impl PartialEq for AppIcon {
     fn eq(&self, other: &Self) -> bool {
@@ -51,17 +52,40 @@ impl Drop for AppIcon {
     }
 }
 impl AppIcon {
+    /// Retry a Shell fallback once after Windows finishes switching packages.
+    /// # Safety
+    /// Call on the owning UI thread, outside painting.
+    pub unsafe fn retry_package(&mut self, now: std::time::Instant) -> bool {
+        if self
+            .package_retry
+            .as_ref()
+            .is_none_or(|retry| now < retry.0)
+        {
+            return false;
+        }
+        let (_, id, pixels) = *self.package_retry.take().unwrap();
+        let Some(handle) = (unsafe { packaged_icon::load(&id, pixels) }) else {
+            return false;
+        };
+        *self = Self {
+            original: 0,
+            handle,
+            package_retry: None,
+        };
+        true
+    }
+
     /// # Safety
     /// Call from a Windows UI thread; the returned icon owns its native handle.
     pub unsafe fn from_file(path: &str, dpi: i32, logical_size: i32) -> Self {
         unsafe {
             if let Some(id) = path.strip_prefix("shell:AppsFolder\\") {
-                if let Some(handle) =
-                    packaged_icon::load(id, (logical_size * dpi / 96).max(1) as u32)
-                {
+                let pixels = (logical_size * dpi / 96).max(1) as u32;
+                if let Some(handle) = packaged_icon::load(id, pixels) {
                     return Self {
                         original: 0,
                         handle,
+                        package_retry: None,
                     };
                 }
                 let hr = CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32);
@@ -89,12 +113,21 @@ impl AppIcon {
                 if hr >= 0 {
                     CoUninitialize();
                 }
-                if !info.hIcon.is_null() {
-                    return Self {
+                let mut icon = if !info.hIcon.is_null() {
+                    Self {
                         original: 0,
                         handle: info.hIcon,
-                    };
-                }
+                        package_retry: None,
+                    }
+                } else {
+                    Self::from_resource(path, 0, dpi, logical_size)
+                };
+                icon.package_retry = Some(Box::new((
+                    std::time::Instant::now() + std::time::Duration::from_secs(3),
+                    id.to_owned(),
+                    pixels,
+                )));
+                return icon;
             }
             Self::from_resource(path, 0, dpi, logical_size)
         }
@@ -136,6 +169,7 @@ impl AppIcon {
             Self {
                 original: 0,
                 handle: icon,
+                package_retry: None,
             }
         }
     }
@@ -149,6 +183,7 @@ impl AppIcon {
                 return Self {
                     original: 0,
                     handle,
+                    package_retry: None,
                 };
             }
             let mut original = 0;
@@ -190,6 +225,7 @@ impl AppIcon {
                 return Self {
                     original,
                     handle: CopyIcon(original as _),
+                    package_retry: None,
                 };
             }
             let mut pid = 0;
@@ -216,6 +252,7 @@ impl AppIcon {
                         return Self {
                             original: pid as usize,
                             handle: extracted,
+                            package_retry: None,
                         };
                     }
                     let mut info: SHFILEINFOW = zeroed();
@@ -236,6 +273,7 @@ impl AppIcon {
                         return Self {
                             original: pid as usize,
                             handle: info.hIcon,
+                            package_retry: None,
                         };
                     }
                 }
@@ -244,12 +282,14 @@ impl AppIcon {
                 return Self {
                     original,
                     handle: CopyIcon(original as _),
+                    package_retry: None,
                 };
             }
             let fallback = LoadIconW(null_mut(), IDI_APPLICATION);
             Self {
                 original: fallback as usize,
                 handle: CopyIcon(fallback),
+                package_retry: None,
             }
         }
     }

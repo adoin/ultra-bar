@@ -42,8 +42,8 @@ $realAssociation = 'Registry::HKEY_CURRENT_USER\Software\Classes\UltraBar.Plugin
 $realBefore = if (Test-Path $realAssociation) { (Get-Item $realAssociation).GetValue('') } else { $null }
 $devBefore = @(Get-CimInstance Win32_Process -Filter "Name = 'ultra-bar.exe'" | Where-Object ExecutablePath -Like "$root\target\dev-run\*").ProcessId
 function Assert([bool]$Condition, [string]$Message) { if (-not $Condition) { throw $Message } }
-function Install([string]$Name, [switch]$ReusePrevious) {
-    $info=[Diagnostics.ProcessStartInfo]::new($installer.FullName)
+function Install([string]$Name, [switch]$ReusePrevious, [string]$Setup = $installer.FullName) {
+    $info=[Diagnostics.ProcessStartInfo]::new($Setup)
     $info.UseShellExecute=$false
     $info.WindowStyle=[Diagnostics.ProcessWindowStyle]::Hidden
     foreach($arg in @('/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART',"/LOG=$TestRoot/$Name.log")){$info.ArgumentList.Add($arg)}
@@ -51,6 +51,18 @@ function Install([string]$Name, [switch]$ReusePrevious) {
     $info.Environment['LOCALAPPDATA']=$installerData
     $p=[Diagnostics.Process]::Start($info);$p.WaitForExit()
     return $p.ExitCode
+}
+function Get-TestInstances {
+    Get-CimInstance Win32_Process -Filter "Name = 'ultra-bar.exe'" | Where-Object ExecutablePath -EQ $exe
+}
+function Confirm-ResumedBar([string]$Name) {
+    $instances = @(Get-TestInstances)
+    Assert ($instances.Count -eq 1) "$Name did not restore exactly one isolated process"
+    Assert ($instances[0].CommandLine.Contains('--installer-test')) 'Restored app must use the isolated identity'
+    $resumed = Get-Process -Id $instances[0].ProcessId
+    Assert (Select-String -LiteralPath "$TestRoot/$Name.log" -SimpleMatch 'Ultra Bar main window detected after launch.' -Quiet) 'Restored window was not detected'
+    $exit = Start-Process -FilePath $exe -ArgumentList '--request-exit' -WindowStyle Hidden -PassThru -Wait
+    Assert ($exit.ExitCode -eq 0 -and $resumed.WaitForExit(3000)) 'Restored instance did not exit normally'
 }
 function Start-TestApp([switch]$Busy) {
     $args = @('--installer-test','--plugins',"`"$installDir/plugins`"",'--profile-root',"`"$profile`"")
@@ -64,6 +76,7 @@ $app = $null
 try {
     Assert ((Install 'fresh') -eq 0) 'Fresh install failed'
     Assert (Test-Path -LiteralPath $exe) 'Missing installed executable'
+    Assert (@(Get-TestInstances).Count -eq 0) 'Fresh silent install unexpectedly launched the bar'
     $payloadSha256=(Get-FileHash -LiteralPath $exe).Hash.ToLowerInvariant()
     Assert ((Startup-Value 'Ultra Bar Installer Test') -eq "`"$exe`" --from-startup") 'Logon startup must be enabled by default'
     Assert ((Get-Item -LiteralPath $exe).VersionInfo.ProductName -eq 'Ultra Bar') 'Missing EXE resource'
@@ -102,6 +115,17 @@ try {
     Assert ($loadedRuntime.FileName -eq (Join-Path $installDir 'vcruntime140.dll')) 'App did not load its bundled runtime'
     Assert ((Install 'upgrade-running' -ReusePrevious) -eq 0) 'Running upgrade or remembered installation directory failed'
     Assert ($app.WaitForExit(3000)) 'Upgrade did not exit the installed process'
+    Confirm-ResumedBar 'upgrade-running'
+    Assert ((Install 'upgrade-stopped' -ReusePrevious) -eq 0) 'Stopped upgrade failed'
+    Assert (@(Get-TestInstances).Count -eq 0) 'Stopped upgrade unexpectedly launched the bar'
+    if ((Get-Item $exe).VersionInfo.FileVersionRaw -le [version]'1.4.1.0') {
+        $cache = Join-Path $startupProfile 'plugin-system/updates'
+        New-Item -ItemType Directory -Force $cache | Out-Null
+        $cached = Join-Path $cache $installer.Name
+        Copy-Item -LiteralPath $installer.FullName -Destination $cached -Force
+        Assert ((Install 'upgrade-legacy' -ReusePrevious -Setup $cached) -eq 0) 'Legacy update failed'
+        Confirm-ResumedBar 'upgrade-legacy'
+    }
     Assert (-not (Startup-Value 'Ultra Bar Installer Test')) 'Upgrade re-enabled disabled startup'
     Assert ((Get-FileHash -LiteralPath "$profile/settings.json").Hash -eq $settingsBefore) 'Upgrade changed settings'
     $app = Start-TestApp -Busy
