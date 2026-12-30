@@ -301,36 +301,54 @@ pub fn initial_pins() -> Vec<Shortcut> {
     load()
 }
 pub fn sync_system_pins() -> Result<serde_json::Value> {
-    let previous = load();
-    let mut next = previous.clone();
-    let mut skipped = vec![];
-    for path in system_pins() {
-        match from_file(&path).and_then(retain_link) {
-            Ok(pin) => {
-                if !next
-                    .iter()
-                    .any(|old: &Shortcut| normalize(&old.executable) == normalize(&pin.executable))
-                {
-                    next.push(pin);
-                }
-            }
-            Err(error) => skipped.push(format!("{}: {error:#}", path.display())),
-        }
-    }
-    for pin in packaged_system_pins() {
-        if !next
-            .iter()
-            .any(|old| normalize(&old.executable) == normalize(&pin.executable))
-        {
-            next.push(pin);
-        }
-    }
-    let imported = next.len().saturating_sub(previous.len());
+    let (pins, mut skipped) = read_system_pins();
+    let mut next = load();
+    let imported = append_pins(&mut next, pins, &mut skipped);
     save_with_reason(&next, "system_import")?;
     Ok(
         serde_json::json!({"imported":imported,"total":next.len(),"names":next.iter().map(|pin|pin.name.as_str()).collect::<Vec<_>>(),"skipped":skipped}),
     )
 }
+fn read_system_pins() -> (Vec<Shortcut>, Vec<String>) {
+    let mut pins = vec![];
+    let mut skipped = vec![];
+    for path in system_pins() {
+        match from_file(&path) {
+            Ok(pin) => pins.push(pin),
+            Err(error) => skipped.push(format!("{}: {error:#}", path.display())),
+        }
+    }
+    pins.extend(packaged_system_pins());
+    (pins, skipped)
+}
+fn append_pins(
+    next: &mut Vec<Shortcut>,
+    pins: impl IntoIterator<Item = Shortcut>,
+    skipped: &mut Vec<String>,
+) -> usize {
+    let before = next.len();
+    for pin in pins {
+        let script = crate::script_shortcuts::is_script(&pin.executable);
+        let key = normalize(&pin.executable);
+        if !script && next.iter().any(|old| normalize(&old.executable) == key) {
+            continue;
+        }
+        let name = pin.name.clone();
+        let result = if script {
+            crate::script_shortcuts::add(pin).map(|_| crate::script_shortcuts::group_pin())
+        } else {
+            retain_link(pin)
+        };
+        match result {
+            Ok(pin) if !script || !next.contains(&pin) => next.push(pin),
+            Ok(_) => (),
+            Err(error) => skipped.push(format!("{name}: {error:#}")),
+        }
+    }
+    next.len() - before
+}
+mod pin_watch;
+pub use pin_watch::PinWatch;
 pub fn pins_message() -> u32 {
     static MESSAGE: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     *MESSAGE
@@ -785,15 +803,14 @@ pub fn packaged_system_pins() -> Vec<Shortcut> {
             .collect()
     }
 }
-pub fn system_pins() -> Vec<PathBuf> {
-    let mut paths: Vec<_> = std::env::var_os("APPDATA")
+fn pin_directory() -> Option<PathBuf> {
+    std::env::var_os("APPDATA")
         .map(PathBuf::from)
-        .and_then(|root| {
-            std::fs::read_dir(
-                root.join("Microsoft/Internet Explorer/Quick Launch/User Pinned/TaskBar"),
-            )
-            .ok()
-        })
+        .map(|root| root.join("Microsoft/Internet Explorer/Quick Launch/User Pinned/TaskBar"))
+}
+pub fn system_pins() -> Vec<PathBuf> {
+    let mut paths: Vec<_> = pin_directory()
+        .and_then(|root| std::fs::read_dir(root).ok())
         .into_iter()
         .flatten()
         .filter_map(Result::ok)
@@ -822,9 +839,10 @@ pub fn system_pins() -> Vec<PathBuf> {
     }
     paths
 }
+const TASKBAND: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Taskband";
 fn taskband_order() -> Option<Vec<u8>> {
     unsafe {
-        let path = wide("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Taskband");
+        let path = wide(TASKBAND);
         let name = wide("Favorites");
         let mut size = 0;
         if RegGetValueW(

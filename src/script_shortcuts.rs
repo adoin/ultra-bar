@@ -7,10 +7,6 @@ use std::{
     process::{Command, Stdio},
 };
 use windows_sys::Win32::System::Threading::{CREATE_BREAKAWAY_FROM_JOB, CREATE_NO_WINDOW};
-#[link(name = "kernel32")]
-unsafe extern "system" {
-    fn AllocConsole() -> i32;
-}
 pub const GROUP: &str = "ultra-bar:scripts";
 pub fn is_script(path: &str) -> bool {
     Path::new(path)
@@ -155,7 +151,7 @@ fn find_program(name: &str) -> Option<PathBuf> {
         .map(|p| p.join(name))
         .find(|p| p.is_file())
 }
-fn command(pin: &Shortcut, arguments: &str) -> Result<Command> {
+fn interpreter(pin: &Shortcut, arguments: &str) -> Result<Command> {
     let ext = Path::new(&pin.executable)
         .extension()
         .and_then(|e| e.to_str())
@@ -204,6 +200,18 @@ fn command(pin: &Shortcut, arguments: &str) -> Result<Command> {
     }
     Ok(command)
 }
+fn command(pin: &Shortcut, arguments: &str) -> Result<Command> {
+    let mut command = interpreter(pin, arguments)?;
+    // No visible console for the interpreter or the launcher. GUI children
+    // still create their own windows and inherit the script environment.
+    command
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    Ok(command)
+}
+
 pub fn run(launch: &str) -> Result<()> {
     let pin = load()
         .into_iter()
@@ -235,18 +243,9 @@ pub fn run(launch: &str) -> Result<()> {
     ultra_bar_native_ui::diagnostics::event(
         "tasks",
         "script.run_requested",
-        serde_json::json!({"name":pin.name,"target":pin.executable}),
+        serde_json::json!({"name":pin.name,"target":pin.executable,"background":true}),
     );
-    // The launcher owns its console, not the taskbar's redirected log handles.
-    ensure!(unsafe { AllocConsole() } != 0, "无法创建脚本控制台");
-    let input = std::fs::OpenOptions::new().read(true).open("CONIN$")?;
-    let output = std::fs::OpenOptions::new().write(true).open("CONOUT$")?;
-    command
-        .stdin(input)
-        .stderr(output.try_clone()?)
-        .stdout(output)
-        .spawn()
-        .context("无法运行脚本")?;
+    command.spawn().context("无法运行脚本")?;
     Ok(())
 }
 pub fn execution_smoke(directory: &Path) -> Result<()> {
@@ -269,13 +268,7 @@ pub fn execution_smoke(directory: &Path) -> Result<()> {
             executable: script.to_string_lossy().into_owned(),
             launch: script.to_string_lossy().into_owned(),
         };
-        let status = command(&pin, "")?
-            .current_dir(&directory)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .creation_flags(CREATE_NO_WINDOW)
-            .status()?;
+        let status = command(&pin, "")?.current_dir(&directory).status()?;
         ensure!(
             status.success() && std::fs::read_to_string(output)?.trim() == "ok",
             "{ext} 脚本启动验证失败"

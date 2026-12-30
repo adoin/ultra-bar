@@ -139,6 +139,7 @@ struct State {
     export: Option<std::path::PathBuf>,
     cancelled_click: bool,
     pins: Vec<crate::task_apps::Shortcut>,
+    pin_watch: Option<crate::task_apps::PinWatch>,
     next_task: usize,
     shell_message: u32,
     attention: std::collections::HashMap<usize, String>,
@@ -303,6 +304,8 @@ pub fn run(options: Options) -> Result<()> {
                 crate::task_apps::initial_pins()
             },
             next_task: 1,
+            pin_watch: (options.takeover && !options.isolated)
+                .then(crate::task_apps::PinWatch::start),
             shell_message: RegisterWindowMessageW(wide("SHELLHOOK").as_ptr()),
             attention: std::collections::HashMap::new(),
             tray_drag: None,
@@ -2779,6 +2782,17 @@ unsafe extern "system" fn wndproc(hwnd: HWND, message: u32, w: WPARAM, l: LPARAM
                     return 0;
                 }
                 if w == 1 {
+                    if state.drag.is_none()
+                        && let Some(watch) = &mut state.pin_watch
+                    {
+                        match watch.poll() {
+                            Ok(true) => {
+                                PostMessageW(hwnd, crate::task_apps::pins_message(), 0, 0);
+                            }
+                            Ok(false) => (),
+                            Err(error) => eprintln!("[system-pins] {error:#}"),
+                        }
+                    }
                     if !state.running_rules.is_empty()
                         && let Some(hit) = crate::fullscreen::running_match(&state.running_rules)
                     {
